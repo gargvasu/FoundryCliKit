@@ -523,7 +523,7 @@ impl SecretProvider for OsKeychainProvider {
 
     #[cfg(target_os = "linux")]
     fn delete(&self, key: &CredentialKey) -> Result<(), CliError> {
-        let _ = std::process::Command::new("secret-tool")
+        match std::process::Command::new("secret-tool")
             .args([
                 "clear",
                 "service",
@@ -531,8 +531,12 @@ impl SecretProvider for OsKeychainProvider {
                 "account",
                 &key.account_id(),
             ])
-            .output();
-        Ok(())
+            .output()
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(CliError::Auth(format!("secret-tool delete failed: {e}"))),
+        }
     }
 
     #[cfg(not(any(
