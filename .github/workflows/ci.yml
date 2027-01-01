@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Rust toolchain
@@ -54,3 +54,23 @@ jobs:
           tool: cargo-audit
       - name: Cargo audit
         run: cargo audit
+
+  generator:
+    name: Independent generator smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Validate generator profiles (local, backend, rich, mcp)
+        run: |
+          cargo build --release --bin foundry-cli-new --locked
+          TMP=$(mktemp -d)
+          trap 'rm -rf "$TMP"' EXIT
+          for prof in local backend rich mcp; do
+            ./target/release/foundry-cli-new "ci-${prof}" --dir "$TMP/ci-${prof}" --profile "$prof" --foundry-cli-path "$PWD"
+            (cd "$TMP/ci-${prof}" && cargo test)
+          done

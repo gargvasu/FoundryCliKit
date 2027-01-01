@@ -23,6 +23,7 @@ Modular, security-first, cross-platform Rust toolkit for building single-owner B
 
 ## Documentation
 
+- [docs/requirements-matrix.md](docs/requirements-matrix.md) — P0/P1/P2 requirements completion matrix.
 - [docs/reuse-assessment.md](docs/reuse-assessment.md) — M0 reuse audit of FoundryKit (`5446bff`) and DayPlan (`3564fe5`)
 - [docs/architecture.md](docs/architecture.md) — Crate boundaries, dependency graph, and feature profiles
 - [docs/security-threat-model.md](docs/security-threat-model.md) — Threat model and mandatory security invariants
