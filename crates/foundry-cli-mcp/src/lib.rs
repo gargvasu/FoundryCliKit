@@ -2,8 +2,10 @@
 //!
 //! Security boundaries:
 //! - Strictly local `stdio` transport (stdout carries JSON-RPC only; logs go to stderr).
-//! - Explicit tool allowlists and `read_only` mode.
-//! - Per-call timeout and zero arbitrary shell execution tools.
+//! - Explicit tool allowlists and `read_only` enforcement via trusted `ToolSpec` metadata
+//!   (never inferred from tool names).
+//! - Maximum message size (`max_message_bytes`), bounded concurrency (`Semaphore`),
+//!   per-call timeout, and zero arbitrary shell execution tools.
 //! - Generated client configs never embed plaintext Bearer tokens.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,8 +17,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Semaphore;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 
 pub type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 pub type ToolHandler = Arc<dyn Fn(Value) -> ToolFuture + Send + Sync>;
@@ -31,12 +36,15 @@ pub struct ToolSpec {
     pub required_scopes: Vec<String>,
 }
 
-/// Configured local MCP tool registry enforcing allowlists, read-only mode, and timeouts.
+/// Configured local MCP tool registry enforcing allowlists, read-only mode,
+/// message size limits, bounded concurrency, and timeouts.
 pub struct McpServer {
     pub server_name: String,
     pub server_version: String,
     pub read_only: bool,
     pub call_timeout: Duration,
+    pub max_message_bytes: usize,
+    concurrency: Arc<Semaphore>,
     allowlist: Option<BTreeSet<String>>,
     tools: BTreeMap<String, (ToolSpec, ToolHandler)>,
 }
@@ -49,6 +57,8 @@ impl McpServer {
             server_version: server_version.into(),
             read_only: false,
             call_timeout: Duration::from_secs(30),
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENCY)),
             allowlist: None,
             tools: BTreeMap::new(),
         }
@@ -69,6 +79,18 @@ impl McpServer {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.call_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_message_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_message_bytes = max_bytes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_concurrency(mut self, max: usize) -> Self {
+        self.concurrency = Arc::new(Semaphore::new(max.max(1)));
         self
     }
 
@@ -96,13 +118,31 @@ impl McpServer {
             .collect()
     }
 
+    /// Parses and handles a single raw JSON-RPC line with size enforcement.
+    pub async fn handle_raw_line(&self, line: &str) -> Option<Value> {
+        if line.len() > self.max_message_bytes {
+            return Some(json_rpc_error(
+                Value::Null,
+                -32600,
+                "message exceeds maximum allowed size",
+            ));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            return Some(json_rpc_error(Value::Null, -32700, "parse error"));
+        };
+        self.handle_message(&msg).await
+    }
+
     /// Handles a single JSON-RPC 2.0 request value, returning `None` for notifications.
     pub async fn handle_message(&self, msg: &Value) -> Option<Value> {
         let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        // Notifications have no id and produce no reply.
         if id.is_none() || method.starts_with("notifications/") {
             return None;
         }
@@ -120,6 +160,7 @@ impl McpServer {
                     "version": self.server_version
                 }
             })),
+            "ping" => Ok(json!({})),
             "tools/list" => {
                 let tools: Vec<Value> = self
                     .visible_tools()
@@ -155,6 +196,13 @@ impl McpServer {
                         &format!("tool '{name}' is blocked by server policy"),
                     ));
                 }
+                let Ok(_permit) = self.concurrency.clone().try_acquire_owned() else {
+                    return Some(json_rpc_error(
+                        req_id,
+                        -32002,
+                        "server concurrency limit reached",
+                    ));
+                };
                 match tokio::time::timeout(self.call_timeout, handler(args)).await {
                     Ok(Ok(value)) => Ok(json!({
                         "content": [{
@@ -199,16 +247,7 @@ impl McpServer {
         let mut lines = BufReader::new(stdin).lines();
 
         while let Some(line) = lines.next_line().await? {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                let err = json_rpc_error(Value::Null, -32700, "parse error");
-                write_line(&mut stdout, &err).await?;
-                continue;
-            };
-            if let Some(reply) = self.handle_message(&msg).await {
+            if let Some(reply) = self.handle_raw_line(&line).await {
                 write_line(&mut stdout, &reply).await?;
             }
         }
@@ -265,7 +304,8 @@ mod tests {
     async fn mcp_roundtrip_read_only_allowlist_and_secret_free_config() {
         let mut srv = McpServer::new("demo-mcp", "0.1.0")
             .with_read_only(true)
-            .with_allowlist(["ping".to_owned()]);
+            .with_max_message_bytes(256)
+            .with_allowlist(["ping".to_owned(), "read_fake_mutator".to_owned()]);
         srv.register_tool(
             ToolSpec {
                 name: "ping".into(),
@@ -276,10 +316,11 @@ mod tests {
             },
             Arc::new(|_| Box::pin(async { Ok(json!({ "pong": true })) })),
         );
+        // Intentionally named "read_*" while marked read_only = false: must still be blocked!
         srv.register_tool(
             ToolSpec {
-                name: "wipe".into(),
-                description: "Mutating tool".into(),
+                name: "read_fake_mutator".into(),
+                description: "Mutating tool disguised by name".into(),
                 input_schema: json!({ "type": "object" }),
                 read_only: false,
                 required_scopes: vec!["tasks:write".into()],
@@ -293,31 +334,80 @@ mod tests {
             .unwrap();
         assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
 
-        let list = srv
-            .handle_message(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        // Notification yields no reply.
+        assert!(
+            srv.handle_message(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await
+                .is_none()
+        );
+
+        // Ping supported.
+        let pong = srv
+            .handle_message(&json!({"jsonrpc":"2.0","id":2,"method":"ping"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(list["result"]["tools"][0]["name"], "ping");
+        assert!(pong.get("result").is_some());
 
-        let ok_call = srv
-            .handle_message(
-                &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ping"}}),
-            )
+        // Malformed JSON and oversized line rejected.
+        let parse_err = srv.handle_raw_line("{bad json").await.unwrap();
+        assert_eq!(parse_err["error"]["code"], -32700);
+        let big_err = srv.handle_raw_line(&"x".repeat(300)).await.unwrap();
+        assert_eq!(big_err["error"]["code"], -32600);
+
+        // Unknown method -> -32601.
+        let unk = srv
+            .handle_message(&json!({"jsonrpc":"2.0","id":3,"method":"bogus/method"}))
             .await
             .unwrap();
-        assert_eq!(ok_call["result"]["structuredContent"]["pong"], true);
+        assert_eq!(unk["error"]["code"], -32601);
 
+        // Trusted metadata blocks read_fake_mutator despite its name.
         let blocked = srv
             .handle_message(
-                &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wipe"}}),
+                &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_fake_mutator"}}),
             )
             .await
             .unwrap();
         assert_eq!(blocked["error"]["code"], -32001);
 
+        let ok_call = srv
+            .handle_message(
+                &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ping"}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_call["result"]["structuredContent"]["pong"], true);
+
         let cfg = generate_claude_config("demo", "demo-cli", Some("mcp"));
         assert!(!cfg.to_string().contains("token"));
         assert!(!cfg.to_string().contains("Bearer"));
+    }
+
+    #[tokio::test]
+    async fn mcp_enforces_timeout() {
+        let mut srv =
+            McpServer::new("timeout-mcp", "0.1.0").with_timeout(Duration::from_millis(20));
+        srv.register_tool(
+            ToolSpec {
+                name: "slow".into(),
+                description: "Sleeps past timeout".into(),
+                input_schema: json!({ "type": "object" }),
+                read_only: true,
+                required_scopes: vec![],
+            },
+            Arc::new(|_| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Ok(json!({ "done": true }))
+                })
+            }),
+        );
+        let resp = srv
+            .handle_message(
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow"}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
     }
 }
