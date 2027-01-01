@@ -73,6 +73,12 @@ enum McpAction {
         stdio: bool,
         #[arg(long)]
         read_only: bool,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        allow_insecure_loopback: bool,
+        #[arg(long, default_value = "FOUNDRY_TOKEN")]
+        token_env: String,
     },
     /// Print secret-free Claude Desktop MCP config snippet.
     Config {
@@ -130,7 +136,13 @@ async fn run(cli: Cli, profiler: &mut PerfProfiler) -> Result<(), CliError> {
             write_stdout_safe(&mut stdout, &to_pretty_json(&who)?)?;
         }
         Commands::Mcp { action } => match action {
-            McpAction::Serve { read_only, .. } => {
+            McpAction::Serve {
+                read_only,
+                url,
+                allow_insecure_loopback,
+                token_env,
+                ..
+            } => {
                 let mut srv = McpServer::new(APP_SLUG, env!("CARGO_PKG_VERSION"))
                     .with_read_only(read_only)
                     .with_timeout(Duration::from_secs(15));
@@ -155,6 +167,40 @@ async fn run(cli: Cli, profiler: &mut PerfProfiler) -> Result<(), CliError> {
                         })
                     }),
                 );
+                if let Some(url) = url {
+                    let client = Arc::new(HttpClient::new(&url, allow_insecure_loopback)?);
+                    let url_for_key = url;
+                    let token_env_name = token_env;
+                    srv.register_tool(
+                        ToolSpec {
+                            name: "backend_whoami".into(),
+                            description: "Inspect authenticated backend credential identity".into(),
+                            input_schema: json!({ "type": "object", "properties": {} }),
+                            read_only: true,
+                            required_scopes: vec![],
+                        },
+                        Arc::new(move |_| {
+                            let client = Arc::clone(&client);
+                            let url_for_key = url_for_key.clone();
+                            let token_env_name = token_env_name.clone();
+                            Box::pin(async move {
+                                let provider = EnvProvider {
+                                    var_name: token_env_name,
+                                };
+                                let key = CredentialKey::new(APP_SLUG, &url_for_key, "env");
+                                let cred = provider
+                                    .load(&key)
+                                    .map_err(|e| e.to_string())?
+                                    .ok_or_else(|| "token env var not set".to_owned())?;
+                                let who = client
+                                    .whoami(&cred.token)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                serde_json::to_value(who).map_err(|e| e.to_string())
+                            })
+                        }),
+                    );
+                }
                 srv.serve_stdio().await?;
             }
             McpAction::Config { profile } => {

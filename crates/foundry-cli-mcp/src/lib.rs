@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -237,22 +237,81 @@ impl McpServer {
         })
     }
 
-    /// Runs the JSON-RPC 2.0 server loop over `stdin` / `stdout` (one JSON object per line).
+    /// Runs the JSON-RPC 2.0 server loop over `stdin` / `stdout` (one JSON object per line),
+    /// enforcing `max_message_bytes` during input reading before unbounded allocation.
     ///
     /// # Errors
     /// Returns [`std::io::Error`] on stream I/O failure.
     pub async fn serve_stdio(&self) -> std::io::Result<()> {
-        let stdin = tokio::io::stdin();
+        let mut reader = BufReader::new(tokio::io::stdin());
         let mut stdout = tokio::io::stdout();
-        let mut lines = BufReader::new(stdin).lines();
 
-        while let Some(line) = lines.next_line().await? {
-            if let Some(reply) = self.handle_raw_line(&line).await {
+        while let Some(item) = read_bounded_line(&mut reader, self.max_message_bytes).await? {
+            let reply = match item {
+                BoundedLine::Oversized => Some(json_rpc_error(
+                    Value::Null,
+                    -32600,
+                    "message exceeds maximum allowed size",
+                )),
+                BoundedLine::Line(bytes) => match std::str::from_utf8(&bytes) {
+                    Ok(line) => self.handle_raw_line(line).await,
+                    Err(_) => Some(json_rpc_error(Value::Null, -32700, "parse error")),
+                },
+            };
+            if let Some(reply) = reply {
                 write_line(&mut stdout, &reply).await?;
             }
         }
         Ok(())
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Line(Vec<u8>),
+    Oversized,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<BoundedLine>> {
+    let limit = max_bytes.saturating_add(1);
+    let mut buf = Vec::new();
+    let n = {
+        let mut limited = reader.take(limit as u64);
+        limited.read_until(b'\n', &mut buf).await?
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        if buf.len() > max_bytes {
+            return Ok(Some(BoundedLine::Oversized));
+        }
+        return Ok(Some(BoundedLine::Line(buf)));
+    }
+    if buf.len() > max_bytes {
+        // Drain the remainder of the oversized line without buffering it.
+        loop {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = chunk.len();
+            reader.consume(len);
+        }
+        return Ok(Some(BoundedLine::Oversized));
+    }
+    Ok(Some(BoundedLine::Line(buf)))
 }
 
 async fn write_line<W: AsyncWriteExt + Unpin>(
@@ -381,6 +440,30 @@ mod tests {
         let cfg = generate_claude_config("demo", "demo-cli", Some("mcp"));
         assert!(!cfg.to_string().contains("token"));
         assert!(!cfg.to_string().contains("Bearer"));
+    }
+
+    #[tokio::test]
+    async fn mcp_bounded_reader_rejects_oversized_and_drains() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{\"ok\":1}\r\n");
+        input.extend_from_slice(&[b'x'; 50]);
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"ok\":2}");
+        let mut reader = BufReader::new(std::io::Cursor::new(input));
+
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            Some(BoundedLine::Line(b"{\"ok\":1}".to_vec()))
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            Some(BoundedLine::Oversized)
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            Some(BoundedLine::Line(b"{\"ok\":2}".to_vec()))
+        );
+        assert_eq!(read_bounded_line(&mut reader, 16).await.unwrap(), None);
     }
 
     #[tokio::test]
