@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ use url::Url;
 
 use crate::error::CliError;
 use crate::metadata::generate_installation_id;
+
+static CFG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_COMPAT_TTL_SECS: u64 = 3600;
@@ -110,10 +113,19 @@ pub fn validate_backend_url(raw: &str, allow_insecure_loopback: bool) -> Result<
 
 impl AppConfig {
     /// Loads configuration from `path`, returning a fresh default if the file does not exist.
+    /// Refuses symlinks for safety.
     ///
     /// # Errors
-    /// Returns [`CliError::Config`] on parse error or unsupported future schema version.
+    /// Returns [`CliError::Config`] on parse error, symlink, or unsupported future schema version.
     pub fn load(path: &Path) -> Result<Self, CliError> {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CliError::Config(format!(
+                "refusing symlink config path: {}",
+                path.display()
+            )));
+        }
         if !path.exists() {
             return Ok(Self::default());
         }
@@ -129,11 +141,20 @@ impl AppConfig {
         Ok(cfg)
     }
 
-    /// Saves configuration atomically via temp file + rename with `0600` mode on Unix.
+    /// Saves configuration atomically via unique temp file + rename with `0600` mode on Unix.
+    /// Refuses symlinks and cleans up the temp file on error.
     ///
     /// # Errors
     /// Returns [`CliError::Config`] or [`CliError::Io`].
     pub fn save(&self, path: &Path) -> Result<(), CliError> {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CliError::Config(format!(
+                "refusing symlink config path: {}",
+                path.display()
+            )));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -141,21 +162,33 @@ impl AppConfig {
         }
         let body = toml::to_string_pretty(self)
             .map_err(|e| CliError::Config(format!("serialize TOML: {e}")))?;
-        let tmp_path = path.with_extension("toml.tmp");
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(body.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            drop(fs::set_permissions(
-                &tmp_path,
-                fs::Permissions::from_mode(0o600),
-            ));
+        let seq = CFG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("toml.tmp.{}.{seq}", std::process::id()));
+        let write_res = (|| -> Result<(), CliError> {
+            let mut f = fs::File::create(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            drop(fs::remove_file(&tmp_path));
         }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        write_res
+    }
+
+    /// Returns a TOML snapshot suitable for inspection (no secrets exist in `AppConfig`).
+    ///
+    /// # Errors
+    /// Returns [`CliError::Config`] on serialization failure.
+    pub fn redacted_toml(&self) -> Result<String, CliError> {
+        toml::to_string_pretty(self).map_err(|e| CliError::Config(format!("serialize TOML: {e}")))
     }
 
     /// Validates all configured profiles and active profile pointer.

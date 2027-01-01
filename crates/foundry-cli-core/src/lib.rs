@@ -115,4 +115,51 @@ mod tests {
         assert!(!r.has_failures());
         assert!(r.render_human().contains("[PASS] (local) config: ok"));
     }
+
+    #[test]
+    fn config_rejects_symlinks_and_supports_concurrent_atomic_writes() {
+        let dir = std::env::temp_dir().join(format!("fck-cfg-conc-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    let mut cfg = AppConfig::default();
+                    cfg.add_profile(&format!("p{i}"), "https://app.example.com", false)
+                        .unwrap();
+                    cfg.save(&p).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let loaded = AppConfig::load(&path).unwrap();
+        loaded.validate().unwrap();
+        assert!(
+            loaded
+                .redacted_toml()
+                .unwrap()
+                .contains("schema_version = 1")
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.toml");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(AppConfig::load(&link).is_err());
+            assert!(loaded.save(&link).is_err());
+        }
+
+        // Multiline control & ANSI escape sanitization
+        let dirty = "line1\x1b[31mred\x1b[0m\r\n\x07line2";
+        let clean = sanitize_terminal_text(dirty);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+        assert!(!clean.contains('\r'));
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

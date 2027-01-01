@@ -83,9 +83,32 @@ impl HttpClient {
         &self.base_url
     }
 
+    /// Parses an HTTP `Server-Timing` `app;dur=<ms>` value into milliseconds when present.
+    #[must_use]
+    pub fn parse_app_server_timing_ms(header_value: &str) -> Option<f64> {
+        header_value.split(',').find_map(|part| {
+            let trimmed = part.trim();
+            if let Some(rest) = trimmed.strip_prefix("app;") {
+                rest.split(';').find_map(|kv| {
+                    kv.trim()
+                        .strip_prefix("dur=")
+                        .and_then(|v| v.parse::<f64>().ok())
+                })
+            } else {
+                None
+            }
+        })
+    }
+
     #[must_use]
     pub fn with_max_body_bytes(mut self, max_bytes: usize) -> Self {
         self.max_body_bytes = max_bytes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
         self
     }
 
@@ -439,5 +462,53 @@ mod tests {
         let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(pair.verifier.as_bytes()));
         assert_eq!(pair.challenge, expected);
         assert!(pair.verifier.len() >= 43);
+    }
+
+    #[tokio::test]
+    async fn retries_idempotent_get_only_and_bounds_body_and_maps_errors() {
+        let server = MockServer::start().await;
+
+        // Unsafe POST 429 must NOT be retried automatically.
+        Mock::given(method("POST"))
+            .and(path("/mutate"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::new(&server.uri(), true)
+            .unwrap()
+            .with_max_body_bytes(32);
+        let resp = client
+            .send(Method::POST, "/mutate", None, Some(&serde_json::json!({})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 429);
+
+        // Oversized body rejected cleanly.
+        Mock::given(method("GET"))
+            .and(path("/huge"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(128)))
+            .mount(&server)
+            .await;
+        assert!(client.send(Method::GET, "/huge", None, None).await.is_err());
+
+        // Structured error mapping.
+        let e403 = HttpResponse {
+            status: 403,
+            request_id: Some("req_1".into()),
+            server_timing: Some("app;dur=1.25".into()),
+            elapsed_ms: 2.0,
+            body: r#"{"error":{"code":"insufficient_scope","message":"missing tasks:write"}}"#
+                .into(),
+        };
+        assert!(matches!(
+            HttpClient::map_error(&e403),
+            CliError::Forbidden(_)
+        ));
+        assert_eq!(
+            HttpClient::parse_app_server_timing_ms("app;dur=1.25"),
+            Some(1.25)
+        );
     }
 }
