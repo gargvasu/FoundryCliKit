@@ -1,0 +1,70 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/foundry-cli-core",
+    "crates/foundry-cli-secrets",
+    "crates/foundry-cli-client",
+    "crates/foundry-cli-ui",
+    "crates/foundry-cli-mcp",
+    "crates/foundry-cli-tooling",
+    "examples/reference-cli",
+    "examples/showcase-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "PolyForm-Noncommercial-1.0.0"
+
+[workspace.dependencies]
+foundry-cli-core = { path = "crates/foundry-cli-core" }
+foundry-cli-secrets = { path = "crates/foundry-cli-secrets" }
+foundry-cli-client = { path = "crates/foundry-cli-client" }
+foundry-cli-ui = { path = "crates/foundry-cli-ui" }
+foundry-cli-mcp = { path = "crates/foundry-cli-mcp" }
+foundry-cli-tooling = { path = "crates/foundry-cli-tooling" }
+
+base64 = "0.23"
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+directories = "6"
+getrandom = "0.4"
+qrcode = { version = "0.14", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "io-std", "sync", "time", "process"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-width = "0.2"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["derive"] }
+
+wiremock = "0.6"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+let_underscore_must_use = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,20 @@
+{
+  "description": "A modular, security-first, cross-platform Rust toolkit for building single-owner BYOB CLI applications and local stdio MCP servers with zero duplicated auth, config, output, UI, or profiling infrastructure.",
+  "projectType": "CLI & Local MCP Developer Foundation",
+  "stack": [
+    "Rust",
+    "Tokio",
+    "Clap",
+    "Reqwest",
+    "Rustls",
+    "MCP",
+    "JSON-RPC",
+    "TOML"
+  ],
+  "highlights": [
+    "Six cohesive crates (core, secrets, client, ui, mcp, tooling) so minimal local CLIs avoid HTTP, auth, MCP, and UI dependencies",
+    "BYOB TOML profile isolation, HTTPS-by-default URL validation, random installation UUIDs, and cross-platform secret providers with zero silent plaintext fallback",
+    "Browser PKCE S256 and headless RFC 8628 device authorization aligned with FoundryKit M11 ClientMetadata, slow_down, and /api/compatibility contracts",
+    "Local stdio MCP JSON-RPC 2.0 server with clean stdout, allowlists, read-only mode, bounded concurrency, and secret-free client config generation"
+  ]
+}
