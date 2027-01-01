@@ -17,6 +17,7 @@ use url::Url;
 
 const CALLBACK_PATH: &str = "/callback";
 const MAX_REQUEST_BYTES: usize = 4096;
+const MAX_REJECTED_REQUESTS: usize = 32;
 
 /// Result captured from the loopback browser redirect callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,8 +77,14 @@ impl LoopbackCallbackListener {
     ) -> Result<PkceCallbackResult, CliError> {
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
+        let mut rejected = 0usize;
 
         loop {
+            if rejected >= MAX_REJECTED_REQUESTS {
+                return Err(CliError::Auth(
+                    "too many invalid callback requests".to_owned(),
+                ));
+            }
             let accept = tokio::select! {
                 res = self.listener.accept() => res.map_err(|e| CliError::Network(format!("callback accept: {e}")))?,
                 () = &mut deadline => {
@@ -88,22 +95,29 @@ impl LoopbackCallbackListener {
             let mut buf = vec![0u8; MAX_REQUEST_BYTES];
             let n = match stream.read(&mut buf).await {
                 Ok(n) if n > 0 => n,
-                _ => continue,
+                _ => {
+                    rejected += 1;
+                    continue;
+                }
             };
             let req_text = String::from_utf8_lossy(&buf[..n]);
             let Some(first_line) = req_text.lines().next() else {
+                rejected += 1;
                 continue;
             };
             let mut parts = first_line.split_whitespace();
             let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else {
+                rejected += 1;
                 send_http(&mut stream, "400 Bad Request", "Invalid callback request.").await;
                 continue;
             };
             let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                rejected += 1;
                 send_http(&mut stream, "400 Bad Request", "Malformed callback URL.").await;
                 continue;
             };
             if parsed.path() != CALLBACK_PATH {
+                rejected += 1;
                 send_http(&mut stream, "404 Not Found", "Not found.").await;
                 continue;
             }
@@ -128,12 +142,14 @@ impl LoopbackCallbackListener {
                 return Err(CliError::Auth(format!("authorization error: {e}")));
             }
             let (Some(c), Some(s)) = (code, state) else {
+                rejected += 1;
                 send_http(&mut stream, "400 Bad Request", "Missing code or state.").await;
                 continue;
             };
             if s != self.expected_state {
+                rejected += 1;
                 send_http(&mut stream, "400 Bad Request", "State mismatch.").await;
-                return Err(CliError::Auth("PKCE callback state mismatch".to_owned()));
+                continue;
             }
             send_http(
                 &mut stream,
@@ -177,15 +193,27 @@ mod tests {
         let res = waiter.await.unwrap().unwrap();
         assert_eq!(res.code, "auth_code_1");
 
-        // Mismatch must fail.
+        // Wrong path + wrong state must NOT abort the listener; valid callback still succeeds.
         let listener2 = LoopbackCallbackListener::bind().await.unwrap();
-        let url_bad = format!(
-            "{}?code=auth_code_2&state=wrong_state",
-            listener2.redirect_uri()
+        let base_port = listener2.redirect_uri().replace("/callback", "");
+        let url_wrong_path = format!("{base_port}/favicon.ico");
+        let url_bad_state = format!("{}?code=bad&state=wrong_state", listener2.redirect_uri());
+        let url_good = format!(
+            "{}?code=auth_code_2&state={}",
+            listener2.redirect_uri(),
+            listener2.state()
         );
         let waiter2 = tokio::spawn(listener2.wait_for_callback(Duration::from_secs(5)));
-        let resp2 = client.get(&url_bad).send().await.unwrap();
-        assert_eq!(resp2.status(), 400);
-        assert!(waiter2.await.unwrap().is_err());
+        assert_eq!(
+            client.get(&url_wrong_path).send().await.unwrap().status(),
+            404
+        );
+        assert_eq!(
+            client.get(&url_bad_state).send().await.unwrap().status(),
+            400
+        );
+        assert_eq!(client.get(&url_good).send().await.unwrap().status(), 200);
+        let res2 = waiter2.await.unwrap().unwrap();
+        assert_eq!(res2.code, "auth_code_2");
     }
 }

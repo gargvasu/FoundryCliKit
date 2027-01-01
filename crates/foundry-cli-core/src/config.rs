@@ -31,6 +31,8 @@ pub struct ProfileConfig {
     pub credential_provider: Option<String>,
     #[serde(default)]
     pub nickname: Option<String>,
+    #[serde(default)]
+    pub privacy_mode: crate::host_meta::PrivacyMode,
 }
 
 const fn default_compat_ttl() -> u64 {
@@ -244,6 +246,7 @@ impl AppConfig {
                 compatibility_ttl_secs: DEFAULT_COMPAT_TTL_SECS,
                 credential_provider: None,
                 nickname: None,
+                privacy_mode: crate::host_meta::PrivacyMode::Standard,
             },
         );
         if self.active_profile.is_none() {

@@ -551,6 +551,35 @@ impl SecretProvider for OsKeychainProvider {
     }
 }
 
+/// Replaces a stored credential safely without losing an existing working credential:
+/// 1. Runs `verify_new` against the newly issued credential before touching storage.
+/// 2. Persists the new credential via `provider.save`.
+/// 3. If persistence fails, invokes `cleanup_new` (e.g., best-effort remote revocation) and
+///    returns the storage error while leaving any existing credential intact.
+///
+/// # Errors
+/// Returns [`CliError`] if verification or storage fails.
+pub fn replace_credential_safely<V, C>(
+    provider: &dyn SecretProvider,
+    new_cred: &StoredCredential,
+    verify_new: V,
+    cleanup_new: C,
+) -> Result<(), CliError>
+where
+    V: FnOnce(&StoredCredential) -> Result<(), CliError>,
+    C: FnOnce(&StoredCredential),
+{
+    if let Err(err) = verify_new(new_cred) {
+        cleanup_new(new_cred);
+        return Err(err);
+    }
+    if let Err(err) = provider.save(new_cred) {
+        cleanup_new(new_cred);
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -633,5 +662,54 @@ mod tests {
         let hf = diags.iter().find(|d| d.name == "headless_file").unwrap();
         assert!(!hf.encrypted_at_rest);
         assert!(diags.iter().any(|d| d.encrypted_at_rest));
+    }
+
+    #[test]
+    fn replace_credential_safely_preserves_existing_on_failure() {
+        let dir = std::env::temp_dir().join(format!("fck-rep-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = HeadlessFileProvider {
+            path: dir.join("cred.json"),
+        };
+        let key = CredentialKey::new("demo", "https://a.example", "home");
+        let old = StoredCredential {
+            key: key.clone(),
+            cli_id: "old".into(),
+            token: SecretString::new("tok_old"),
+            scopes: vec!["tasks:read".into()],
+            credential_nickname: None,
+        };
+        p.save(&old).unwrap();
+
+        let bad_new = StoredCredential {
+            key: key.clone(),
+            cli_id: "new".into(),
+            token: SecretString::new("tok_new"),
+            scopes: vec!["tasks:read".into()],
+            credential_nickname: None,
+        };
+        let mut cleaned = false;
+        assert!(
+            replace_credential_safely(
+                &p,
+                &bad_new,
+                |_| Err(CliError::Auth("verify failed".into())),
+                |_| cleaned = true,
+            )
+            .is_err()
+        );
+        assert!(cleaned);
+        assert_eq!(p.load(&key).unwrap().unwrap().cli_id, "old");
+
+        // Save error on read-only provider also triggers cleanup and never panics.
+        let ro = EnvProvider {
+            var_name: "FCK_NONEXISTENT_RO".into(),
+        };
+        let mut cleaned2 = false;
+        assert!(replace_credential_safely(&ro, &bad_new, |_| Ok(()), |_| cleaned2 = true).is_err());
+        assert!(cleaned2);
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }
