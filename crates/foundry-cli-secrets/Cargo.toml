@@ -1,0 +1,18 @@
+[package]
+name = "foundry-cli-secrets"
+description = "Cross-platform credential storage with zeroized secrets and zero silent plaintext fallback."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+foundry-cli-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

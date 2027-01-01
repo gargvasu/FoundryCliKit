@@ -1,0 +1,16 @@
+[package]
+name = "foundry-cli-ui"
+description = "Terminal capability detection, themes, panels, status badges, ASCII art, charts, sparklines, gauges, and QR codes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+foundry-cli-core.workspace = true
+qrcode.workspace = true
+unicode-width.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "foundry-cli-mcp"
+description = "Local stdio MCP JSON-RPC 2.0 server with allowlists, read-only mode, bounded timeouts, and secret-free client config."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

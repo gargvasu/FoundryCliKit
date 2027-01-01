@@ -1,0 +1,21 @@
+[package]
+name = "foundry-cli-tooling"
+description = "Opt-in profiling, benchmarking, clap docs-to-Markdown/JSON, shell completions, and foundry-cli-new generator."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "foundry-cli-new"
+path = "src/bin/foundry-cli-new.rs"
+
+[dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

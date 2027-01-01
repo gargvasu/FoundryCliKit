@@ -1,0 +1,21 @@
+[package]
+name = "reference-cli"
+description = "Reference FoundryKit-connected CLI and local stdio MCP server built on FoundryCliKit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+foundry-cli-client.workspace = true
+foundry-cli-core.workspace = true
+foundry-cli-mcp.workspace = true
+foundry-cli-secrets.workspace = true
+foundry-cli-tooling.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
