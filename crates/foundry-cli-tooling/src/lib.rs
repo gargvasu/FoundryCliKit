@@ -9,4 +9,7 @@ pub mod shell;
 pub use bench::{BenchComparison, BenchReport, compare_baseline, run_bench};
 pub use docs::{CommandDoc, generate_json_docs, generate_markdown_docs};
 pub use profiler::{PerfProfiler, PhaseTiming};
-pub use shell::{ShellKind, generate_completion};
+pub use shell::{
+    ShellInstallPlan, ShellKind, completion_status, generate_completion, install_completion,
+    uninstall_completion,
+};

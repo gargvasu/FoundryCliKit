@@ -11,8 +11,10 @@ use foundry_cli_tooling::{
     PerfProfiler, ShellKind, generate_completion, generate_markdown_docs, run_bench,
 };
 use foundry_cli_ui::{
-    TerminalCaps, Theme, render_banner, render_bar_chart, render_gauge, render_markdown_basic,
-    render_panel, render_qr_code, render_sparkline,
+    TerminalCaps, Theme, TreeNode, render_banner, render_bar_chart, render_calendar_heatmap,
+    render_gauge, render_histogram, render_line_chart, render_markdown_basic, render_panel,
+    render_qr_code, render_sparkline, render_status_badge, render_timeline, render_tree,
+    render_vertical_bar_chart,
 };
 
 #[derive(Debug, Parser)]
@@ -96,6 +98,64 @@ fn run(cli: Cli, profiler: &mut PerfProfiler) -> Result<(), CliError> {
                 render_sparkline(&[2.0, 5.0, 3.0, 8.0, 6.0, 9.0, 4.0], caps)
             ));
             s.push_str(&format!("{}\n\n", render_gauge("Coverage", 86.5, 20, caps)));
+            s.push_str(&format!(
+                "{}\n\n",
+                render_status_badge(true, "All crates healthy", caps, theme)
+            ));
+            s.push_str(&render_tree(
+                &TreeNode {
+                    label: "FoundryCliKit".into(),
+                    children: vec![
+                        TreeNode {
+                            label: "core".into(),
+                            children: vec![],
+                        },
+                        TreeNode {
+                            label: "client".into(),
+                            children: vec![],
+                        },
+                    ],
+                },
+                caps,
+            ));
+            s.push('\n');
+            s.push_str(&render_vertical_bar_chart(
+                &[
+                    ("Mo", 2.0),
+                    ("Tu", 5.0),
+                    ("We", 4.0),
+                    ("Th", 7.0),
+                    ("Fr", 3.0),
+                ],
+                4,
+                caps,
+            ));
+            s.push('\n');
+            s.push_str(&render_line_chart(&[1.0, 4.0, 2.0, 5.0, 3.0, 6.0], 4, caps));
+            s.push('\n');
+            s.push_str(&render_histogram(
+                &[1.0, 1.5, 2.2, 2.4, 2.9, 4.0],
+                3,
+                12,
+                caps,
+            ));
+            s.push('\n');
+            s.push_str(&render_calendar_heatmap(
+                &[0, 1, 2, 3, 4, 2, 0, 1, 3, 4, 4, 2, 1, 0],
+                7,
+                caps,
+            ));
+            s.push('\n');
+            s.push_str(&render_timeline(
+                &[
+                    ("M0", "Init"),
+                    ("M5", "Tooling"),
+                    ("M6", "MCP"),
+                    ("M10", "Ready"),
+                ],
+                caps,
+            ));
+            s.push('\n');
             s.push_str(&render_markdown_basic(
                 "# Notes\n## Highlights\n- Clean stdout\n- No silent plaintext fallback",
                 caps,
