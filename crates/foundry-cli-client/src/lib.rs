@@ -285,6 +285,37 @@ impl HttpClient {
             .ok_or_else(|| CliError::Network("missing pkce code in response".into()))
     }
 
+    /// Starts PKCE S256 browser authorization with locked `ClientMetadata` and loopback redirect URI.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] on HTTP or JSON failure.
+    pub async fn start_pkce_browser(
+        &self,
+        code_challenge: &str,
+        device_label: &str,
+        scopes: &[String],
+        redirect_uri: &str,
+        state: &str,
+        metadata: Option<&ClientMetadata>,
+    ) -> Result<PkceBrowserStartResponse, CliError> {
+        let body = serde_json::json!({
+            "code_challenge": code_challenge,
+            "device_label": device_label,
+            "scopes": scopes,
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "metadata": metadata,
+        });
+        let resp = self
+            .send(Method::POST, "/api/v1/auth/pkce/start", None, Some(&body))
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_error(&resp));
+        }
+        serde_json::from_str(&resp.body)
+            .map_err(|e| CliError::Network(format!("invalid pkce browser start JSON: {e}")))
+    }
+
     /// Exchanges a PKCE authorization code with its S256 verifier.
     ///
     /// # Errors
@@ -436,6 +467,63 @@ pub enum DevicePollOutcome {
         token: String,
         scopes: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PkceBrowserStartResponse {
+    pub code: String,
+    #[serde(default)]
+    pub authorization_uri: Option<String>,
+}
+
+/// Selected interactive CLI authentication protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthProtocol {
+    BrowserPkce,
+    DeviceFlow,
+}
+
+/// Selects the authentication protocol before starting login.
+///
+/// Advertises `BrowserPkce` only when not headless and the server advertises
+/// `auth.pkce_browser`. Never silently downgrades an explicit `--pkce` request.
+///
+/// # Errors
+/// Returns [`CliError::Config`] if conflicting flags are set or `--pkce` is
+/// explicitly requested against a backend that does not advertise `auth.pkce_browser`.
+pub fn select_auth_protocol(
+    compat: Option<&CompatibilityResponse>,
+    explicit_pkce: bool,
+    explicit_device: bool,
+    headless: bool,
+) -> Result<AuthProtocol, CliError> {
+    if explicit_pkce && explicit_device {
+        return Err(CliError::Config(
+            "cannot combine --pkce and --device flags".into(),
+        ));
+    }
+    if explicit_pkce && headless {
+        return Err(CliError::Config(
+            "cannot combine --pkce and --headless flags".into(),
+        ));
+    }
+    if explicit_device || headless {
+        return Ok(AuthProtocol::DeviceFlow);
+    }
+    let supports_browser_pkce = compat.is_some_and(|c| c.has_capability("auth.pkce_browser"));
+    if explicit_pkce {
+        if supports_browser_pkce {
+            return Ok(AuthProtocol::BrowserPkce);
+        }
+        return Err(CliError::Config(
+            "backend does not advertise auth.pkce_browser capability; use device authorization instead".into(),
+        ));
+    }
+    if supports_browser_pkce {
+        Ok(AuthProtocol::BrowserPkce)
+    } else {
+        Ok(AuthProtocol::DeviceFlow)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -593,6 +681,97 @@ mod tests {
         assert_eq!(
             HttpClient::parse_app_server_timing_ms("app;dur=1.25"),
             Some(1.25)
+        );
+    }
+
+    fn compat_with(caps: &[&str]) -> CompatibilityResponse {
+        CompatibilityResponse {
+            schema_version: 1,
+            application: "dayplan".into(),
+            server_version: "0.2.0".into(),
+            supported_api_versions: vec!["v1".into()],
+            preferred_api_version: "v1".into(),
+            cli: CliCompatibility {
+                minimum_version: None,
+                recommended_version: None,
+            },
+            clients: std::collections::BTreeMap::new(),
+            capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+            foundrykit_version: "0.1.0".into(),
+            openapi_sha256: "abc".into(),
+            release_url: None,
+            upgrade_instructions: None,
+        }
+    }
+
+    #[test]
+    fn selects_auth_protocol_strictly_without_insecure_downgrade() {
+        let with_pkce = compat_with(&["auth.pkce_browser"]);
+        let legacy = compat_with(&[]);
+
+        // Auto-select picks BrowserPkce only when server advertises capability and not headless.
+        assert_eq!(
+            select_auth_protocol(Some(&with_pkce), false, false, false).unwrap(),
+            AuthProtocol::BrowserPkce
+        );
+        assert_eq!(
+            select_auth_protocol(Some(&legacy), false, false, false).unwrap(),
+            AuthProtocol::DeviceFlow
+        );
+        assert_eq!(
+            select_auth_protocol(None, false, false, false).unwrap(),
+            AuthProtocol::DeviceFlow
+        );
+        assert_eq!(
+            select_auth_protocol(Some(&with_pkce), false, false, true).unwrap(),
+            AuthProtocol::DeviceFlow
+        );
+        assert_eq!(
+            select_auth_protocol(Some(&with_pkce), false, true, false).unwrap(),
+            AuthProtocol::DeviceFlow
+        );
+
+        // Explicit --pkce fails cleanly when unsupported (never silently downgrades).
+        assert!(select_auth_protocol(Some(&legacy), true, false, false).is_err());
+        assert!(select_auth_protocol(None, true, false, false).is_err());
+        assert_eq!(
+            select_auth_protocol(Some(&with_pkce), true, false, false).unwrap(),
+            AuthProtocol::BrowserPkce
+        );
+
+        // Conflicting flags are rejected.
+        assert!(select_auth_protocol(Some(&with_pkce), true, true, false).is_err());
+        assert!(select_auth_protocol(Some(&with_pkce), true, false, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn start_pkce_browser_sends_redirect_and_state() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/auth/pkce/start"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": "pkce_code_1",
+                "authorization_uri": "https://planner.example.com/auth/authorize?code=pkce_code_1"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::new(&server.uri(), true).unwrap();
+        let resp = client
+            .start_pkce_browser(
+                "challenge_123",
+                "Mac CLI",
+                &["read".into()],
+                "http://127.0.0.1:43210/callback",
+                "state_xyz",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.code, "pkce_code_1");
+        assert_eq!(
+            resp.authorization_uri.as_deref(),
+            Some("https://planner.example.com/auth/authorize?code=pkce_code_1")
         );
     }
 }
