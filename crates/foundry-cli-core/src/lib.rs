@@ -3,6 +3,7 @@
 pub mod config;
 pub mod doctor;
 pub mod error;
+pub mod host_meta;
 pub mod metadata;
 pub mod output;
 
@@ -13,6 +14,10 @@ pub use config::{
 };
 pub use doctor::{CheckScope, CheckStatus, DoctorCheck, DoctorReport};
 pub use error::{CliError, ExitCode};
+pub use host_meta::{
+    DEFAULT_EXPIRY_WARNING_SECS, HostMetadata, PrivacyMode, discover_host_metadata,
+    format_expiry_warning, parse_duration_secs,
+};
 pub use metadata::{ClientMetadata, ClientType, generate_installation_id, sanitize_terminal_text};
 pub use output::{
     OutputFormat, TabularData, csv_escape, md_escape, to_pretty_json, write_stdout_safe,

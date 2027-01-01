@@ -2,6 +2,8 @@
 //! and compatibility discovery with bounded per-profile TTL caching.
 
 pub mod compat;
+pub mod pkce_loopback;
+pub mod tailscale;
 
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,8 @@ pub use compat::{
     CliCompatibility, CompatibilityCache, CompatibilityResponse, CompatibilityStatus,
     evaluate_compatibility,
 };
+pub use pkce_loopback::{LoopbackCallbackListener, PkceCallbackResult};
+pub use tailscale::{TailscaleSelfInfo, discover_tailscale_self, parse_tailscale_self_json};
 
 const DEFAULT_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_RETRIES: u32 = 2;
