@@ -374,6 +374,50 @@ pub struct DeviceStartResponse {
     pub user_code: String,
     pub expires_in_secs: u64,
     pub interval_secs: u64,
+    #[serde(default)]
+    pub verification_uri: Option<String>,
+    #[serde(default)]
+    pub verification_uri_complete: Option<String>,
+}
+
+impl DeviceStartResponse {
+    /// Returns the safest server-provided verification URL that matches `trusted_base_url`
+    /// (exact scheme, host, and effective port; zero embedded credentials).
+    /// Prefers `verification_uri_complete`, falling back to `verification_uri`.
+    /// Returns `None` if neither is present or if the URL is invalid / cross-origin.
+    #[must_use]
+    pub fn validated_verification_url(&self, trusted_base_url: &str) -> Option<String> {
+        let trusted = url::Url::parse(trusted_base_url.trim()).ok()?;
+        let trusted_origin = (
+            trusted.scheme(),
+            trusted.host_str()?,
+            trusted.port_or_known_default(),
+        );
+        for candidate in [
+            self.verification_uri_complete.as_deref(),
+            self.verification_uri.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Ok(parsed) = url::Url::parse(candidate.trim()) else {
+                continue;
+            };
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                continue;
+            }
+            if !matches!(parsed.scheme(), "http" | "https") {
+                continue;
+            }
+            let Some(host) = parsed.host_str() else {
+                continue;
+            };
+            if (parsed.scheme(), host, parsed.port_or_known_default()) == trusted_origin {
+                return Some(parsed.as_str().to_owned());
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,6 +498,42 @@ mod tests {
             .await;
         let poll = client.poll_device_auth("dc_1").await.unwrap();
         assert!(matches!(poll, DevicePollOutcome::SlowDown));
+    }
+
+    #[test]
+    fn validates_device_verification_uris_against_trusted_origin() {
+        let base = "https://planner.example.com";
+        let full = DeviceStartResponse {
+            device_code: "dc".into(),
+            user_code: "ABCD-EFGH".into(),
+            expires_in_secs: 600,
+            interval_secs: 5,
+            verification_uri: Some("https://planner.example.com/auth/device".into()),
+            verification_uri_complete: Some(
+                "https://planner.example.com/auth/device?user_code=ABCD-EFGH".into(),
+            ),
+        };
+        assert_eq!(
+            full.validated_verification_url(base).as_deref(),
+            Some("https://planner.example.com/auth/device?user_code=ABCD-EFGH")
+        );
+
+        let evil = DeviceStartResponse {
+            verification_uri_complete: Some("https://evil.example/phish".into()),
+            verification_uri: Some("https://planner.example.com/auth/device".into()),
+            ..full.clone()
+        };
+        assert_eq!(
+            evil.validated_verification_url(base).as_deref(),
+            Some("https://planner.example.com/auth/device")
+        );
+
+        let legacy = DeviceStartResponse {
+            verification_uri: None,
+            verification_uri_complete: None,
+            ..full
+        };
+        assert!(legacy.validated_verification_url(base).is_none());
     }
 
     #[test]
